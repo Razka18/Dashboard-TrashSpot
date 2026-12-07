@@ -12,7 +12,7 @@ import html
 import logging
 import os
 import time
-from collections import Counter, deque
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +46,9 @@ INFER_EVERY = 0.35   # detik: jeda minimal antar deteksi YOLO pada kamera terpil
 #    (atau pakai garis miring biasa  ->  "D:/Data/CCTV/jalan.mp4")
 #  - Path relatif dihitung dari folder app.py.
 #  - Kamera yang tidak diisi / path-nya salah akan tampil "offline".
+#  - WEBCAM LAPTOP: isi "webcam": 0 (indeks kamera; 0 = kamera bawaan, coba 1
+#    jika ada kamera lain) sebagai ganti "videos". Webcam hanya menyala saat
+#    kameranya dipilih. Syarat: app dijalankan di laptop yang punya kameranya.
 # =====================================================================
 CAMERA_CONFIG = {
     1: {"label": "Jalan Utama", "banjar": "Banjar Dinas Delod Rurung",
@@ -56,6 +59,8 @@ CAMERA_CONFIG = {
         "videos": ["PERLU_VERIFIKASI_Tidak_Sesuai_Kategori"]},                              # tidak ada folder = offline
     4: {"label": "Tempat Sampah", "banjar": "Banjar Dinas Sakenan Blodan",
         "videos": ["CCTV_4_Tempat_Sampah"]},
+    5: {"label": "Webcam Laptop", "banjar": "Uji coba webcam",
+        "webcam": 0},                                   # hapus baris ini jika webcam tidak dipakai
 }
 CAPTURE_DIR = BASE / "data" / "captures"
 MAX_TICKS = int(os.environ.get("TRASHSPOT_MAX_TICKS", "0"))  # 0 = tanpa batas (untuk uji)
@@ -68,31 +73,25 @@ CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
 PAGES = ["Dashboard", "Pantau CCTV", "Riwayat"]
 CATS = {  # kategori: (latar, teks, titik/bar)
     "Bersih": ("#dcebe3", "#1f5a41", "#2d6a4f"),
-    "Cukup Bersih": ("#eaf1d3", "#4a5e12", "#8fa83a"),
-    "Perlu Dibersihkan": ("#fde7c2", "#7a4a00", "#e0a21c"),
-    "Sangat Perlu Dibersihkan": ("#f8d3c5", "#8a2a0a", "#c4410c"),
+    "Perlu Dibersihkan": ("#f8d3c5", "#8a2a0a", "#c4410c"),
 }
-# Ambang kategori: jumlah objek sampah terlihat per foto (sesuai tabel laporan).
-#   0 -> Bersih | 1-3 -> Cukup Bersih | 4-9 -> Perlu Dibersihkan | >=10 -> Sangat Perlu Dibersihkan
-CATEGORY_RULES = ((0, "Bersih"), (3, "Cukup Bersih"), (9, "Perlu Dibersihkan"))
-CATEGORY_TOP = "Sangat Perlu Dibersihkan"
+# 2 kategori kebersihan (jumlah objek sampah terdeteksi per foto):
+#   0 -> Bersih (tidak ada sampah) | >= 1 -> Perlu Dibersihkan
 
 
 def categorize(n: int, th=None) -> str:
     """Kategori kebersihan dari jumlah objek per foto. Parameter `th` diabaikan
     (dipertahankan agar pemanggilan lama tetap jalan)."""
-    for upper, name in CATEGORY_RULES:
-        if n <= upper:
-            return name
-    return CATEGORY_TOP
+    return "Bersih" if n <= 0 else "Perlu Dibersihkan"
 
 
-# Data lama di database menyimpan kategori dari ambang lama. Supaya semua tampilan selalu
-# konsisten dengan tabel ambang di atas, kategori dihitung ulang dari jumlah objek (`total`).
+# Data lama di database memakai 4 kategori. Supaya semua tampilan konsisten dengan 2 kategori
+# baru, kategori & prioritas dihitung ulang dari jumlah objek (`total`).
 def _recat(df):
     if df is not None and len(df) and "total" in df.columns:
         df = df.copy()
         df["category"] = df["total"].astype(int).map(categorize)
+        df["priority"] = df["category"].map(db.PRIORITY)
     return df
 
 
@@ -109,6 +108,7 @@ def _get_analysis(analysis_id):
     if r is not None and r.get("total") is not None:
         r = dict(r)
         r["category"] = categorize(int(r["total"]))
+        r["priority"] = db.PRIORITY[r["category"]]
     return r
 
 
@@ -430,7 +430,7 @@ def page_dashboard(cams) -> None:
     for c in latest["counts"]:
         agg.update(c)
     top_name = cap(pretty(agg.most_common(1)[0][0])) if agg else "—"
-    n_high = int((latest["priority"] == "Tinggi").sum())
+    n_dirty = int((latest["category"] == "Perlu Dibersihkan").sum())
 
     def kpi(val, label, small=False, alert=False):
         return (f'<div class="kpi {"alert" if alert else ""}"><b class="{"sm" if small else ""}">{val}</b>'
@@ -441,7 +441,7 @@ def page_dashboard(cams) -> None:
                       + kpi(n_loc, "lokasi telah diperiksa")
                       + kpi(total, "sampah terdeteksi (pemeriksaan terakhir)")
                       + kpi(esc(top_name), "jenis paling banyak ditemukan", small=True)
-                      + kpi(n_high, "lokasi prioritas tinggi", alert=True)
+                      + kpi(n_dirty, "lokasi perlu dibersihkan", alert=True)
                       + '</div>'), unsafe_allow_html=True)
 
     # kiri: dua kartu bertumpuk (jarak pasti) | kanan: prioritas pembersihan
@@ -634,8 +634,9 @@ def page_cctv(cams, det: WasteDetector) -> None:
 
     # ---- 4 kartu kamera
     thumb_ph, info_ph = {}, {}
-    for i in range(0, len(cams), 4):
-        for col, cam in zip(st.columns(4, gap="small"), cams[i:i + 4]):
+    per_row = min(max(len(cams), 1), 5)
+    for i in range(0, len(cams), per_row):
+        for col, cam in zip(st.columns(per_row, gap="small"), cams[i:i + per_row]):
             with col.container(key=f"cam_{cam.no}"):
                 thumb_ph[cam.no], info_ph[cam.no] = st.empty(), st.empty()
                 thumb_ph[cam.no].markdown(f'<div class="thumb-ph {"" if cam.online else "hatch"}"></div>',
@@ -663,8 +664,8 @@ def page_cctv(cams, det: WasteDetector) -> None:
             with st.container(key="auto_card"):
                 st.markdown("<h3>Pengambilan otomatis</h3>", unsafe_allow_html=True)
                 label = st.selectbox("Ambil gambar setiap", list(INTERVALS), index=2, key="interval_label")
-                st.caption("Setiap hasil analisis tersimpan otomatis ke riwayat lokasi. Ambang batas "
-                           "kategori dikalibrasi bersama petugas desa.")
+                st.caption("Setiap hasil analisis tersimpan otomatis ke riwayat lokasi. Bersih = tidak ada "
+                           "sampah terdeteksi; Perlu Dibersihkan = minimal 1 sampah terdeteksi.")
 
     # Loop pemutaran di bawah tidak pernah selesai, jadi Streamlit tidak sempat menghapus sisa
     # elemen halaman lain (mis. kartu "Semua pemeriksaan" dari Riwayat). Elemen lama itu ada di
@@ -677,10 +678,10 @@ def page_cctv(cams, det: WasteDetector) -> None:
     players = ss.setdefault("players", {})
     for cam in online:
         p = players.get(cam.no)
-        if p is None or p.videos != cam.videos:
+        if p is None or p.videos != cam.videos or p.webcam != (cam.webcam if not cam.videos else None):
             if p is not None:
                 p.close()
-            players[cam.no] = CameraPlayer(cam.videos)
+            players[cam.no] = CameraPlayer(cam.videos, cam.webcam)
     interval = INTERVALS[label]
     now = time.time()
     if ss.get("_applied_interval") != label or "next_due" not in ss:
@@ -694,7 +695,6 @@ def page_cctv(cams, det: WasteDetector) -> None:
 
     # ---- loop pemutaran (berhenti otomatis saat ada interaksi / ganti halaman)
     # Video selalu diputar penuh; YOLO jalan di thread terpisah supaya tidak menahan tampilan.
-    smooth: deque = deque(maxlen=5)
     last_t: dict[int, float] = {}
     last_thumb: dict[int, float] = {}
     last_html: dict[str, str] = {}
@@ -708,24 +708,36 @@ def page_cctv(cams, det: WasteDetector) -> None:
         sel_pack = None
         for cam in online:
             is_sel = cam.no == sel_cam.no
+            p = players[cam.no]
+            if p.webcam is not None and not is_sel:        # webcam hanya menyala saat dipilih
+                if last_thumb.get(cam.no) != -1:
+                    p.close()
+                    thumb_ph[cam.no].markdown('<div class="thumb-ph" style="display:flex;align-items:center;'
+                                              'justify-content:center;color:#cfd8cf;font-size:12.5px">'
+                                              'Webcam nonaktif</div>', unsafe_allow_html=True)
+                    last_thumb[cam.no] = -1
+                continue
             if not is_sel and t0 - last_thumb.get(cam.no, 0.0) < THUMB_EVERY:
                 continue                                   # thumbnail tidak perlu secepat video utama
-            p = players[cam.no]
             step = min(60, max(1, round((t0 - last_t.get(cam.no, t0 - 0.05)) * p.fps)))
             last_t[cam.no] = t0
             frame = p.next(step)
             if frame is None:
+                if is_sel and p.error and last_html.get("err") != p.error:
+                    big_ph.markdown(f'<div class="main-skel" style="padding:0 2rem;text-align:center">'
+                                    f'{esc(p.error)}</div>', unsafe_allow_html=True)
+                    last_html["err"] = p.error
                 continue
             if not is_sel:
                 last_thumb[cam.no] = t0
                 thumb_ph[cam.no].image(shrink(frame, 320), channels="BGR", output_format="JPEG", width="stretch")
                 continue
 
+            last_html.pop("err", None)
             fs = shrink(frame, 960)
             if fut is not None and fut.done():             # ambil hasil deteksi yang sudah selesai
                 try:
                     cur_dets, have_dets = fut.result(), True
-                    smooth.append(len(cur_dets))
                 except Exception:                          # noqa: BLE001
                     pass
                 fut = None
@@ -738,7 +750,7 @@ def page_cctv(cams, det: WasteDetector) -> None:
                                          f"{p.name} · {fdate(now_dt, True)} · {now_dt:%H:%M}"),
                          channels="BGR", output_format="JPEG", width="stretch")
             if have_dets:
-                cat = categorize(int(np.median(smooth)), th)
+                cat = categorize(len(cur_dets), th)
                 for key, ph, content in (("c", cond_ph, cond_html(cat, len(cur_dets))),
                                          ("t", types_ph, types_html(Counter(pretty(d.class_name)
                                                                             for d in cur_dets)))):
@@ -761,6 +773,8 @@ def page_cctv(cams, det: WasteDetector) -> None:
             if interval is None or tnow < due.get(cam.no, float("inf")):
                 continue
             p = players[cam.no]
+            if p.webcam is not None and cam.no != sel_cam.no:
+                continue                                  # webcam nonaktif: tidak ada gambar baru
             if cam.no == sel_cam.no and sel_pack is not None and have_dets:
                 fs, dets = sel_pack
             elif p.last is not None:
@@ -777,15 +791,6 @@ def page_cctv(cams, det: WasteDetector) -> None:
         if MAX_TICKS and tick >= MAX_TICKS:
             break
         time.sleep(max(0.0, 0.04 - (time.time() - t0)))
-
-
-def save_th() -> None:
-    ss = st.session_state
-    b, c, p = ss["th_b"], ss["th_c"], ss["th_p"]
-    if b < c < p:
-        db.set_thresholds(b, c, p)
-    else:
-        st.toast("Ambang harus berurutan: Bersih < Cukup < Perlu.", icon="⚠️")
 
 
 # ================================================================== main

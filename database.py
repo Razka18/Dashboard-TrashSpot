@@ -15,11 +15,13 @@ import pandas as pd
 
 DB_PATH = Path(__file__).resolve().parent / "data" / "trashspot.db"
 
-CATEGORIES = ["Bersih", "Cukup Bersih", "Perlu Dibersihkan", "Sangat Perlu Dibersihkan"]
-PRIORITY = {"Bersih": "Rendah", "Cukup Bersih": "Rendah",
-            "Perlu Dibersihkan": "Sedang", "Sangat Perlu Dibersihkan": "Tinggi"}
-# Ambang awal (jumlah objek per gambar) - kalibrasi bersama petugas desa.
-DEFAULT_THRESHOLDS = {"bersih": 4, "cukup": 12, "perlu": 24}
+# 2 kategori kebersihan:
+#   Bersih            - tidak ada sampah yang terdeteksi
+#   Perlu Dibersihkan - minimal 1 sampah terdeteksi
+CATEGORIES = ["Bersih", "Perlu Dibersihkan"]
+PRIORITY = {"Bersih": "Rendah", "Perlu Dibersihkan": "Sedang"}
+# Maksimum jumlah objek per gambar yang masih dianggap Bersih.
+DEFAULT_THRESHOLDS = {"bersih": 0}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS analyses (
@@ -67,21 +69,14 @@ def get_thresholds() -> dict[str, int]:
     return {k: int(rows.get(f"t_{k}", v)) for k, v in DEFAULT_THRESHOLDS.items()}
 
 
-def set_thresholds(bersih: int, cukup: int, perlu: int) -> None:
+def set_thresholds(bersih: int = 0) -> None:
     with _conn() as c:
-        c.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)",
-                      [("t_bersih", str(bersih)), ("t_cukup", str(cukup)),
-                       ("t_perlu", str(perlu))])
+        c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", ("t_bersih", str(bersih)))
 
 
-def categorize(total: int, th: dict[str, int]) -> str:
-    if total <= th["bersih"]:
-        return CATEGORIES[0]
-    if total <= th["cukup"]:
-        return CATEGORIES[1]
-    if total <= th["perlu"]:
-        return CATEGORIES[2]
-    return CATEGORIES[3]
+def categorize(total: int, th: dict[str, int] | None = None) -> str:
+    maks_bersih = (th or DEFAULT_THRESHOLDS)["bersih"]
+    return CATEGORIES[0] if total <= maks_bersih else CATEGORIES[1]
 
 
 # ------------------------------------------------------------------ analisis
